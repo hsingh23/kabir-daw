@@ -29,7 +29,7 @@ export class AudioRecorder {
         }
     }
 
-    async initInput(deviceId?: string) {
+    async initInput(deviceId: string | undefined = this.selectedInputDeviceId) {
         if (this.activeStream) {
             this.activeStream.getTracks().forEach(t => t.stop());
         }

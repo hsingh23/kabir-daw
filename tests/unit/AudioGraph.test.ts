@@ -26,10 +26,11 @@ describe('Audio Graph Connectivity', () => {
         expect(eng.masterMid.connectedNodes).toContain(eng.masterHigh);
         
         // High -> Compressor
-        expect(eng.masterHigh.connectedNodes).toContain(eng.compressor);
+        expect(eng.masterHigh.connectedNodes).toContain(eng.masterCompressor);
         
-        // Compressor -> Analyser
-        expect(eng.compressor.connectedNodes).toContain(eng.masterAnalyser);
+        // Compressor -> Limiter -> Analyser
+        expect(eng.masterCompressor.connectedNodes).toContain(eng.masterLimiter);
+        expect(eng.masterLimiter.connectedNodes).toContain(eng.masterAnalyser);
         
         // Analyser -> Destination
         expect(eng.masterAnalyser.connectedNodes).toContain(eng.ctx.destination);

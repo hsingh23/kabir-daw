@@ -58,7 +58,7 @@ export class SynthVoice {
             if (this.ctx instanceof AudioContext) {
                 // Store timeout ID so we can cancel it if stopNow is called
                 if (this.cleanupTimeout) clearTimeout(this.cleanupTimeout);
-                this.cleanupTimeout = window.setTimeout(() => this.cleanup(), (release + 0.2) * 1000);
+                this.cleanupTimeout = window.setTimeout(() => this.cleanup(), (stopTime - this.ctx.currentTime + 0.1) * 1000);
             }
         } catch(e) {
             // Context might be closed

@@ -1,18 +1,19 @@
 
-import { Clip, Track, ProjectState, TanpuraState, TablaState } from '../types';
+import { AutomationPoint, Clip, Track, ProjectState, TanpuraState, TablaState } from '../types';
 import { audioBufferToWav } from './utils';
 import { SynthVoice } from './SynthVoice';
 import { AudioRecorder } from './AudioRecorder';
-import { makeDistortionCurve, EQ_FREQS, shallowEqual } from './utils';
+import { makeDistortionCurve, EQ_FREQS, shallowEqual, getAutomationValueAtTime, getClipNotes, noteToFreq } from './utils';
 
-const LOOKAHEAD = 0.1; // 100ms
+const MAX_LATE = 0.1; // notes later than this (a tab back from the background) are dropped, not played in a burst
 const SCHEDULE_AHEAD_TIME = 0.15; // 150ms
 
-// Re-declaring for context scope
 const NOTE_FREQS: Record<string, number> = {
   'C': 261.63, 'C#': 277.18, 'D': 293.66, 'D#': 311.13, 'E': 329.63, 'F': 349.23,
   'F#': 369.99, 'G': 392.00, 'G#': 415.30, 'A': 440.00, 'A#': 466.16, 'B': 493.88
 };
+
+const NO_PRE_SENDS: Track['sendConfig'] = { reverbPre: false, delayPre: false, chorusPre: false };
 
 export class TrackChannel {
     public input: GainNode;
@@ -104,12 +105,15 @@ export class TrackChannel {
         this.chorusSendPost.connect(busNodes.chorus);
     }
 
-    update(track: Track, time: number, effectiveMute: boolean) {
+    // smooth: false sets every value at once (offline render: nothing is sounding yet)
+    update(track: Track, time: number, effectiveMute: boolean, smooth = true) {
         const now = time;
-        const rampTime = 0.02; 
+        const rampTime = smooth ? 0.02 : 0;
+        const eqRampTime = smooth ? 0.1 : 0;
 
         if (this.cache.mix.volume !== track.volume || this.cache.mix.effectiveMute !== effectiveMute) {
             const targetVol = effectiveMute ? 0 : track.volume;
+            this.gain.gain.cancelScheduledValues(now); // automation scheduled ahead would undo a mute
             this.gain.gain.setTargetAtTime(targetVol, now, rampTime);
             this.cache.mix.volume = track.volume;
             this.cache.mix.effectiveMute = effectiveMute;
@@ -121,9 +125,9 @@ export class TrackChannel {
         }
 
         if (!shallowEqual(this.cache.processing.eq, track.eq)) {
-            this.eqLow.gain.setTargetAtTime(track.eq.low, now, 0.1);
-            this.eqMid.gain.setTargetAtTime(track.eq.mid, now, 0.1);
-            this.eqHigh.gain.setTargetAtTime(track.eq.high, now, 0.1);
+            this.eqLow.gain.setTargetAtTime(track.eq.low, now, eqRampTime);
+            this.eqMid.gain.setTargetAtTime(track.eq.mid, now, eqRampTime);
+            this.eqHigh.gain.setTargetAtTime(track.eq.high, now, eqRampTime);
             this.cache.processing.eq = { ...track.eq };
         }
 
@@ -145,7 +149,8 @@ export class TrackChannel {
             this.cache.processing.distortion = track.distortion || 0;
         }
 
-        if (!shallowEqual(this.cache.routing.sends, track.sends) || !shallowEqual(this.cache.routing.sendConfig, track.sendConfig)) {
+        const sendConfig = track.sendConfig ?? NO_PRE_SENDS; // projects saved before it existed
+        if (!shallowEqual(this.cache.routing.sends, track.sends) || !shallowEqual(this.cache.routing.sendConfig, sendConfig)) {
             const updateSendNode = (preNode: GainNode, postNode: GainNode, val: number, isPre: boolean) => {
                 const targetPre = isPre ? val : 0;
                 const targetPost = isPre ? 0 : val;
@@ -153,12 +158,12 @@ export class TrackChannel {
                 postNode.gain.setTargetAtTime(targetPost, now, rampTime);
             };
 
-            updateSendNode(this.reverbSendPre, this.reverbSendPost, track.sends.reverb, track.sendConfig.reverbPre);
-            updateSendNode(this.delaySendPre, this.delaySendPost, track.sends.delay, track.sendConfig.delayPre);
-            updateSendNode(this.chorusSendPre, this.chorusSendPost, track.sends.chorus, track.sendConfig.chorusPre);
+            updateSendNode(this.reverbSendPre, this.reverbSendPost, track.sends.reverb, sendConfig.reverbPre);
+            updateSendNode(this.delaySendPre, this.delaySendPost, track.sends.delay, sendConfig.delayPre);
+            updateSendNode(this.chorusSendPre, this.chorusSendPost, track.sends.chorus, sendConfig.chorusPre);
 
             this.cache.routing.sends = { ...track.sends };
-            this.cache.routing.sendConfig = { ...track.sendConfig };
+            this.cache.routing.sendConfig = { ...sendConfig };
         }
     }
 
@@ -177,9 +182,142 @@ export class TrackChannel {
     }
 }
 
+function createImpulseResponse(ctx: BaseAudioContext): AudioBuffer {
+    const rate = ctx.sampleRate;
+    const length = rate * 2.0; 
+    const impulse = ctx.createBuffer(2, length, rate);
+    const L = impulse.getChannelData(0);
+    const R = impulse.getChannelData(1);
+    for (let i = 0; i < length; i++) {
+        const decay = Math.pow(1 - i / length, 3);
+        L[i] = (Math.random() * 2 - 1) * decay;
+        R[i] = (Math.random() * 2 - 1) * decay;
+    }
+    return impulse;
+}
+
+// Master chain and FX buses, for playback and for export. The caller connects masterLimiter to its output.
+function createMixBus(ctx: BaseAudioContext) {
+    const masterGain = ctx.createGain();
+    const masterCompressor = ctx.createDynamicsCompressor();
+    const masterLimiter = ctx.createDynamicsCompressor();
+    const masterLow = ctx.createBiquadFilter();
+    const masterMid = ctx.createBiquadFilter();
+    const masterHigh = ctx.createBiquadFilter();
+
+    masterLow.type = 'lowshelf';
+    masterLow.frequency.value = EQ_FREQS.low;
+    masterMid.type = 'peaking';
+    masterMid.frequency.value = EQ_FREQS.mid;
+    masterHigh.type = 'highshelf';
+    masterHigh.frequency.value = EQ_FREQS.high;
+
+    masterLimiter.threshold.value = -0.5;
+    masterLimiter.knee.value = 0;
+    masterLimiter.ratio.value = 20;
+    masterLimiter.attack.value = 0.001;
+    masterLimiter.release.value = 0.1;
+
+    masterGain.connect(masterLow);
+    masterLow.connect(masterMid);
+    masterMid.connect(masterHigh);
+    masterHigh.connect(masterCompressor);
+    masterCompressor.connect(masterLimiter);
+
+    const reverbInput = ctx.createGain();
+    const reverbNode = ctx.createConvolver();
+    const reverbReturn = ctx.createGain();
+    reverbNode.buffer = createImpulseResponse(ctx);
+    reverbInput.connect(reverbNode);
+    reverbNode.connect(reverbReturn);
+    reverbReturn.connect(masterGain);
+
+    const delayInput = ctx.createGain();
+    const delayNode = ctx.createDelay(1.0);
+    const delayFeedback = ctx.createGain();
+    const delayReturn = ctx.createGain();
+    delayNode.delayTime.value = 0.3;
+    delayFeedback.gain.value = 0.4;
+    delayInput.connect(delayNode);
+    delayNode.connect(delayFeedback);
+    delayFeedback.connect(delayNode);
+    delayNode.connect(delayReturn);
+    delayReturn.connect(masterGain);
+
+    const chorusInput = ctx.createGain();
+    const chorusReturn = ctx.createGain();
+    const chorusDelay = ctx.createDelay(0.1);
+    const chorusOsc = ctx.createOscillator();
+    const chorusGain = ctx.createGain();
+    chorusDelay.delayTime.value = 0.03;
+    chorusOsc.frequency.value = 1.5;
+    chorusGain.gain.value = 0.002;
+    chorusOsc.connect(chorusGain);
+    chorusGain.connect(chorusDelay.delayTime);
+    chorusOsc.start();
+    chorusInput.connect(chorusDelay);
+    chorusDelay.connect(chorusReturn);
+    chorusReturn.connect(masterGain);
+
+    return {
+        masterGain, masterLow, masterMid, masterHigh, masterCompressor, masterLimiter,
+        reverbInput, reverbNode, reverbReturn,
+        delayInput, delayNode, delayFeedback, delayReturn,
+        chorusInput, chorusReturn, chorusOsc, chorusGain
+    };
+}
+
+// Plays an audio clip from `elapsed` seconds into it. Clip times are timeline seconds, clip.offset is buffer seconds.
+function startClipSource(ctx: BaseAudioContext, buffer: AudioBuffer, clip: Clip, destination: AudioNode, clipStart: number, elapsed: number) {
+    const source = ctx.createBufferSource();
+    const speed = clip.speed || 1;
+    const detune = clip.detune || 0;
+    const rate = speed * Math.pow(2, detune / 1200);
+    source.buffer = buffer;
+    source.playbackRate.value = speed;
+    source.detune.value = detune;
+
+    const gain = ctx.createGain();
+    source.connect(gain);
+    gain.connect(destination);
+
+    const level = clip.gain ?? 1;
+    const start = Math.max(0, clipStart + elapsed); // a negative time throws, and rounding can give one at context time 0
+    const end = clipStart + clip.duration;
+    const fadeOutStart = clip.duration - clip.fadeOut;
+    let startLevel = level;
+    if (elapsed < clip.fadeIn) startLevel = level * (elapsed / clip.fadeIn);
+    else if (elapsed > fadeOutStart) startLevel = level * ((clip.duration - elapsed) / clip.fadeOut);
+    gain.gain.setValueAtTime(startLevel, start);
+    if (elapsed < clip.fadeIn) gain.gain.linearRampToValueAtTime(level, clipStart + clip.fadeIn);
+    if (clip.fadeOut > 0) {
+        if (elapsed < fadeOutStart) gain.gain.setValueAtTime(level, clipStart + fadeOutStart);
+        gain.gain.linearRampToValueAtTime(0, end);
+    }
+
+    const bufferOffset = ((clip.offset || 0) + elapsed * rate) % buffer.duration;
+    source.loop = bufferOffset + (end - start) * rate > buffer.duration + 0.001;
+    source.start(start, bufferOffset);
+    source.stop(end);
+    return { source, gain };
+}
+
+// Volume automation between two timeline times; `at` turns a timeline time into a context time.
+function scheduleAutomation(param: AudioParam, points: AutomationPoint[], from: number, to: number, at: (time: number) => number) {
+    const sorted = [...points].sort((a, b) => a.time - b.time);
+    param.setValueAtTime(getAutomationValueAtTime(sorted, from, 1), at(from));
+    let previous = sorted.findLast(p => p.time <= from);
+    for (const point of sorted) {
+        if (point.time <= from || point.time >= to) continue;
+        if (previous?.curve === 'step') param.setValueAtTime(point.value, at(point.time));
+        else param.linearRampToValueAtTime(point.value, at(point.time));
+        previous = point;
+    }
+    param.linearRampToValueAtTime(getAutomationValueAtTime(sorted, to, 1), at(to));
+}
+
 export class AudioEngine {
   ctx: AudioContext;
-  offlineCtx: OfflineAudioContext | null = null;
   
   // Master Chain
   masterGain: GainNode;
@@ -260,75 +398,29 @@ export class AudioEngine {
     const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
     this.ctx = new AudioContextClass({ latencyHint: 'interactive' });
     
-    // Create Nodes
-    this.masterGain = this.ctx.createGain();
-    this.masterCompressor = this.ctx.createDynamicsCompressor();
-    this.masterLimiter = this.ctx.createDynamicsCompressor(); 
-    this.masterLow = this.ctx.createBiquadFilter();
-    this.masterMid = this.ctx.createBiquadFilter();
-    this.masterHigh = this.ctx.createBiquadFilter();
+    const mix = createMixBus(this.ctx);
+    this.masterGain = mix.masterGain;
+    this.masterCompressor = mix.masterCompressor;
+    this.masterLimiter = mix.masterLimiter;
+    this.masterLow = mix.masterLow;
+    this.masterMid = mix.masterMid;
+    this.masterHigh = mix.masterHigh;
+    this.reverbNode = mix.reverbNode;
+    this.reverbInput = mix.reverbInput;
+    this.reverbReturn = mix.reverbReturn;
+    this.delayNode = mix.delayNode;
+    this.delayInput = mix.delayInput;
+    this.delayReturn = mix.delayReturn;
+    this.delayFeedback = mix.delayFeedback;
+    this.chorusInput = mix.chorusInput;
+    this.chorusReturn = mix.chorusReturn;
+    this.chorusOsc = mix.chorusOsc;
+    this.chorusGain = mix.chorusGain;
+
     this.masterAnalyser = this.ctx.createAnalyser();
-    
-    this.masterLow.type = 'lowshelf';
-    this.masterLow.frequency.value = EQ_FREQS.low;
-    this.masterMid.type = 'peaking';
-    this.masterMid.frequency.value = EQ_FREQS.mid;
-    this.masterHigh.type = 'highshelf';
-    this.masterHigh.frequency.value = EQ_FREQS.high;
     this.masterAnalyser.fftSize = 2048;
-
-    this.masterLimiter.threshold.value = -0.5;
-    this.masterLimiter.knee.value = 0;
-    this.masterLimiter.ratio.value = 20; 
-    this.masterLimiter.attack.value = 0.001; 
-    this.masterLimiter.release.value = 0.1;
-
-    this.masterGain.connect(this.masterLow);
-    this.masterLow.connect(this.masterMid);
-    this.masterMid.connect(this.masterHigh);
-    this.masterHigh.connect(this.masterCompressor);
-    this.masterCompressor.connect(this.masterLimiter);
     this.masterLimiter.connect(this.masterAnalyser);
     this.masterAnalyser.connect(this.ctx.destination);
-
-    // --- Reverb Bus ---
-    this.reverbInput = this.ctx.createGain();
-    this.reverbNode = this.ctx.createConvolver();
-    this.reverbReturn = this.ctx.createGain();
-    this.createImpulseResponse(); 
-    this.reverbInput.connect(this.reverbNode);
-    this.reverbNode.connect(this.reverbReturn);
-    this.reverbReturn.connect(this.masterGain);
-
-    // --- Delay Bus ---
-    this.delayInput = this.ctx.createGain();
-    this.delayNode = this.ctx.createDelay(1.0);
-    this.delayFeedback = this.ctx.createGain();
-    this.delayReturn = this.ctx.createGain();
-    this.delayNode.delayTime.value = 0.3;
-    this.delayFeedback.gain.value = 0.4;
-    this.delayInput.connect(this.delayNode);
-    this.delayNode.connect(this.delayFeedback);
-    this.delayFeedback.connect(this.delayNode);
-    this.delayNode.connect(this.delayReturn);
-    this.delayReturn.connect(this.masterGain);
-
-    // --- Chorus Bus ---
-    this.chorusInput = this.ctx.createGain();
-    this.chorusReturn = this.ctx.createGain();
-    const chorusDelay = this.ctx.createDelay(0.1);
-    chorusDelay.delayTime.value = 0.03;
-    this.chorusOsc = this.ctx.createOscillator();
-    this.chorusGain = this.ctx.createGain();
-    this.chorusOsc.frequency.value = 1.5; 
-    this.chorusGain.gain.value = 0.002; 
-    this.chorusOsc.connect(this.chorusGain);
-    this.chorusGain.connect(chorusDelay.delayTime);
-    this.chorusOsc.start();
-    
-    this.chorusInput.connect(chorusDelay);
-    chorusDelay.connect(this.chorusReturn);
-    this.chorusReturn.connect(this.masterGain);
 
     // --- Input Monitoring ---
     this.inputAnalyser = this.ctx.createAnalyser();
@@ -398,17 +490,16 @@ export class AudioEngine {
 
   private loadPromises = new Map<string, Promise<AudioBuffer>>();
 
-  async loadAudio(key: string, blob: Blob): Promise<AudioBuffer> {
-      if (this.buffers.has(key)) return this.buffers.get(key)!;
+  loadAudio(key: string, blob: Blob): Promise<AudioBuffer> {
+      if (this.buffers.has(key)) return Promise.resolve(this.buffers.get(key)!);
       if (this.loadPromises.has(key)) return this.loadPromises.get(key)!;
 
       const promise = (async () => {
           const arrayBuffer = await blob.arrayBuffer();
           const audioBuffer = await this.ctx.decodeAudioData(arrayBuffer);
           this.buffers.set(key, audioBuffer);
-          this.loadPromises.delete(key);
           return audioBuffer;
-      })();
+      })().finally(() => this.loadPromises.delete(key));
 
       this.loadPromises.set(key, promise);
       return promise;
@@ -491,14 +582,14 @@ export class AudioEngine {
       this.isPlaying = true;
       
       this._startTime = this.ctx.currentTime - startTime;
-      this._scheduledTime = this.ctx.currentTime;
+      this._scheduledTime = this.ctx.currentTime - 1e-6; // so that rounding doesn't drop a note right at startTime
+      tracks.forEach(t => {
+          if (t.automation?.volume?.length) this.getTrackChannel(t.id).gain.gain.cancelScheduledValues(this.ctx.currentTime);
+      });
       
-      const secondsPerBeat = 60 / this.bpm;
-      const secondsPerStep = secondsPerBeat / 4;
-      const startStep = Math.floor(startTime / secondsPerStep);
-      this.currentStep = startStep;
-      this._nextNoteTime = this.ctx.currentTime + (secondsPerStep - (startTime % secondsPerStep));
-      if (startTime % secondsPerStep === 0) this._nextNoteTime = this.ctx.currentTime;
+      const secondsPerStep = 60 / this.bpm / 4;
+      this.currentStep = Math.ceil(startTime / secondsPerStep - 1e-6);
+      this._nextNoteTime = this._startTime + this.currentStep * secondsPerStep;
 
       // Start Tanpura
       this.nextTanpuraNoteTime = this.ctx.currentTime + 0.1;
@@ -555,7 +646,6 @@ export class AudioEngine {
   // Call this separately from component to update config
   // New method for unified backing track handling
   syncBacking(tanpura: TanpuraState, tabla: TablaState) {
-      const tanpuraChanged = !shallowEqual(this.tanpuraConfig, tanpura);
       this.tanpuraConfig = tanpura;
       
       const currentTime = this.ctx.currentTime;
@@ -630,13 +720,7 @@ export class AudioEngine {
       source.loop = true;
       source.connect(this.tablaGain);
       
-      // Calculate start offset to keep in phase if we are mid-playback?
-      // Since tabla has its own BPM which might differ from project, 
-      // strict phase locking is hard without warping. 
-      // For now, we just start the loop from 0 or aligned to beat if possible?
-      // Simple approach: Start from 0 immediately (or aligned to next bar if we wanted to be fancy)
-      // The user prompt implies these are backing loops.
-      
+      // From the top, not in phase with the project: tabla has its own BPM
       source.start(this.ctx.currentTime);
       this.activeTablaSource = source;
   }
@@ -676,18 +760,24 @@ export class AudioEngine {
           }
       });
 
-      // 2. Schedule Automation
+      // 2. Automation and MIDI notes: each moment of the timeline is scheduled once
+      const from = Math.max(this._scheduledTime, currentTime - MAX_LATE) - this._startTime;
+      this._scheduledTime = schedulerWindowEnd;
+      const isAnySolo = tracks.some(t => t.solo);
+
       tracks.forEach(track => {
-          if (track.automation?.volume) {
-              const channel = this.getTrackChannel(track.id);
-              track.automation.volume.forEach(point => {
-                  if (point.time >= projectTimeStart && point.time < projectTimeEnd) {
-                      const time = this._startTime + point.time;
-                      channel.gain.gain.cancelScheduledValues(time);
-                      channel.gain.gain.linearRampToValueAtTime(point.value, time);
-                  }
-              });
+          if (track.muted || (isAnySolo && !track.solo)) return;
+          if (track.automation?.volume?.length) {
+              const param = this.getTrackChannel(track.id).gain.gain;
+              scheduleAutomation(param, track.automation.volume, from, projectTimeEnd, time => Math.max(0, this._startTime + time));
           }
+          if (track.type !== 'instrument' || !track.instrument) return;
+          clips.forEach(clip => {
+              if (clip.trackId !== track.id || clip.muted) return;
+              for (const n of getClipNotes(clip, from, projectTimeEnd)) {
+                  this.scheduleNote(track.id, n.note, n.start, n.duration, track.instrument, n.velocity);
+              }
+          });
       });
 
       // 3. Sequencer & Metronome
@@ -732,45 +822,14 @@ export class AudioEngine {
       if (!track || track.muted) return;
 
       const channel = this.getTrackChannel(track.id);
-      
-      const source = this.ctx.createBufferSource();
-      source.buffer = buffer;
-      source.playbackRate.value = clip.speed || 1.0;
-      source.detune.value = clip.detune || 0;
-      
-      const clipGainNode = this.ctx.createGain();
-      clipGainNode.gain.value = clip.gain ?? 1.0;
-      
-      source.connect(clipGainNode);
-      clipGainNode.connect(channel.input);
+      const { source, gain } = startClipSource(this.ctx, buffer, clip, channel.input, this._startTime + clip.start, startOffset);
 
-      const startTime = this._startTime + clip.start;
-      const duration = clip.duration;
-      const playStartTime = startTime + startOffset; 
-      
-      const bufferOffset = (clip.offset || 0) + (startOffset * (clip.speed || 1));
-      const playDuration = duration - startOffset;
-      
-      if (playDuration <= 0) return;
-
-      source.start(playStartTime, bufferOffset, playDuration);
-      
-      if (clip.fadeIn > 0) {
-          const absStartTime = startTime;
-          clipGainNode.gain.setValueAtTime(0, absStartTime);
-          clipGainNode.gain.linearRampToValueAtTime(clip.gain ?? 1.0, absStartTime + clip.fadeIn);
-      }
-      if (clip.fadeOut > 0) {
-          const absEndTime = startTime + duration;
-          clipGainNode.gain.setValueAtTime(clip.gain ?? 1.0, absEndTime - clip.fadeOut);
-          clipGainNode.gain.linearRampToValueAtTime(0, absEndTime);
-      }
-
-      this.activeSources.set(clip.id, { source, gain: clipGainNode });
+      this.activeSources.set(clip.id, { source, gain });
       
       source.onended = () => {
-          this.activeSources.delete(clip.id);
-          try { clipGainNode.disconnect(); } catch(e) {}
+          // After a seek the same clip already has a new source: leave that one tracked
+          if (this.activeSources.get(clip.id)?.source === source) this.activeSources.delete(clip.id);
+          try { gain.disconnect(); } catch(e) {}
       };
   }
 
@@ -879,12 +938,10 @@ export class AudioEngine {
   triggerNoteAttack(trackId: string, note: number, config: any, velocity: number) {
       const channel = this.getTrackChannel(trackId);
       const voice = new SynthVoice(this.ctx, channel.input, config);
-      const freq = 440 * Math.pow(2, (note - 69) / 12);
       
-      voice.play(freq, velocity, this.ctx.currentTime, config);
+      this.triggerNoteRelease(trackId, note);
+      voice.play(noteToFreq(note), velocity, this.ctx.currentTime, config);
       this.scheduledSynthVoices.add(voice);
-      
-      if (!channel.activeVoices) channel.activeVoices = new Map();
       channel.activeVoices.set(note, voice);
   }
 
@@ -905,12 +962,15 @@ export class AudioEngine {
   scheduleNote(trackId: string, note: number, time: number, duration: number, config: any, velocity: number) {
       const channel = this.getTrackChannel(trackId);
       const voice = new SynthVoice(this.ctx, channel.input, config);
-      const freq = 440 * Math.pow(2, (note - 69) / 12);
-      const startTime = this._startTime + time;
+      const startTime = Math.max(0, this._startTime + time);
       
-      voice.play(freq, velocity, startTime, config);
+      voice.play(noteToFreq(note), velocity, startTime, config);
       voice.triggerRelease(startTime + duration);
       this.scheduledSynthVoices.add(voice);
+      voice.osc!.onended = () => {
+          voice.disconnect();
+          this.scheduledSynthVoices.delete(voice);
+      };
   }
 
   // --- Misc ---
@@ -924,29 +984,14 @@ export class AudioEngine {
 
   async playCountIn(bars: number, bpm: number) {
       if (bars <= 0) return;
-      this.metronomeEnabled = true; 
       const secondsPerBeat = 60 / bpm;
       const totalTime = bars * 4 * secondsPerBeat;
       
       const now = this.ctx.currentTime;
       for (let i = 0; i < bars * 4; i++) {
-          this.scheduleMetronome(now + (i * secondsPerBeat), i);
+          this.scheduleMetronome(now + (i * secondsPerBeat), i * 4); // it counts in 16th steps
       }
       return new Promise<void>(resolve => setTimeout(resolve, totalTime * 1000));
-  }
-
-  private createImpulseResponse() {
-      const rate = this.ctx.sampleRate;
-      const length = rate * 2.0; 
-      const impulse = this.ctx.createBuffer(2, length, rate);
-      const L = impulse.getChannelData(0);
-      const R = impulse.getChannelData(1);
-      for (let i = 0; i < length; i++) {
-          const decay = Math.pow(1 - i / length, 3);
-          L[i] = (Math.random() * 2 - 1) * decay;
-          R[i] = (Math.random() * 2 - 1) * decay;
-      }
-      this.reverbNode.buffer = impulse;
   }
 
   private generateMetronomeSounds() {
@@ -973,9 +1018,9 @@ export class AudioEngine {
   setMasterCompressor(threshold: number, ratio: number, knee: number, attack: number, release: number) {
       this.masterCompressor.threshold.value = threshold;
       this.masterCompressor.ratio.value = ratio;
-      this.masterCompressor.knee.value = knee || 30;
-      this.masterCompressor.attack.value = attack || 0.003;
-      this.masterCompressor.release.value = release || 0.25;
+      this.masterCompressor.knee.value = knee;
+      this.masterCompressor.attack.value = attack;
+      this.masterCompressor.release.value = release;
   }
 
   setMasterEq(low: number, mid: number, high: number) {
@@ -1048,48 +1093,54 @@ export class AudioEngine {
       return newBuffer;
   }
 
+  // The playback graph and scheduling on an offline context. Sequencer, drone, tanpura and tabla are not exported.
   async renderProject(project: ProjectState): Promise<Blob | null> {
-      let maxTime = 0;
-      project.clips.forEach(c => {
-          if (c.start + c.duration > maxTime) maxTime = c.start + c.duration;
-      });
-      maxTime += 2; 
-
+      const duration = Math.max(0, ...project.clips.map(c => c.start + c.duration)) + 2;
       const OfflineContext = window.OfflineAudioContext || (window as any).webkitOfflineAudioContext;
-      const offlineCtx = new OfflineContext(2, maxTime * 44100, 44100);
-      
-      const master = offlineCtx.createGain();
-      master.connect(offlineCtx.destination);
-      master.gain.value = project.masterVolume;
+      const offlineCtx: OfflineAudioContext = new OfflineContext(2, Math.ceil(duration * 44100), 44100);
 
+      const mix = createMixBus(offlineCtx);
+      const { masterEq, masterCompressor, effects } = project;
+      mix.masterLimiter.connect(offlineCtx.destination);
+      mix.masterGain.gain.value = project.masterVolume;
+      mix.masterLow.gain.value = masterEq.low;
+      mix.masterMid.gain.value = masterEq.mid;
+      mix.masterHigh.gain.value = masterEq.high;
+      mix.masterCompressor.threshold.value = masterCompressor.threshold;
+      mix.masterCompressor.ratio.value = masterCompressor.ratio;
+      mix.masterCompressor.knee.value = masterCompressor.knee ?? 30;
+      mix.masterCompressor.attack.value = masterCompressor.attack ?? 0.003;
+      mix.masterCompressor.release.value = masterCompressor.release ?? 0.25;
+      mix.reverbReturn.gain.value = effects.reverb;
+      mix.delayReturn.gain.value = effects.delay;
+      mix.chorusReturn.gain.value = effects.chorus;
+
+      const isAnySolo = project.tracks.some(t => t.solo);
       for (const track of project.tracks) {
-          if (track.muted) continue;
-          const clips = project.clips.filter(c => c.trackId === track.id);
-          
-          for (const clip of clips) {
-              if (clip.muted) continue;
-              if (clip.bufferKey && this.buffers.has(clip.bufferKey)) {
-                  const src = offlineCtx.createBufferSource();
-                  src.buffer = this.buffers.get(clip.bufferKey)!;
-                  
-                  const gain = offlineCtx.createGain();
-                  gain.gain.value = track.volume * (clip.gain ?? 1.0);
-                  
-                  src.connect(gain);
-                  gain.connect(master);
-                  
-                  src.start(clip.start, clip.offset, clip.duration);
+          if (track.muted || (isAnySolo && !track.solo)) continue;
+          const channel = new TrackChannel(offlineCtx, mix.masterGain, { reverb: mix.reverbInput, delay: mix.delayInput, chorus: mix.chorusInput });
+          channel.update(track, 0, false, false);
+          if (track.automation?.volume?.length) {
+              scheduleAutomation(channel.gain.gain, track.automation.volume, 0, duration, time => time);
+          }
+
+          for (const clip of project.clips) {
+              if (clip.trackId !== track.id || clip.muted) continue;
+              if (clip.notes) {
+                  if (track.type !== 'instrument' || !track.instrument) continue;
+                  for (const n of getClipNotes(clip, 0, duration)) {
+                      const voice = new SynthVoice(offlineCtx, channel.input, track.instrument);
+                      voice.play(noteToFreq(n.note), n.velocity, n.start, track.instrument);
+                      voice.triggerRelease(n.start + n.duration);
+                  }
+              } else {
+                  const buffer = clip.bufferKey && this.buffers.get(clip.bufferKey);
+                  if (buffer) startClipSource(offlineCtx, buffer, clip, channel.input, clip.start, 0);
               }
           }
       }
 
-      // Note: We're not rendering backing tracks (Tabla/Tanpura) in offline render currently
-      // as they fetch external assets or generate procedurally in complex ways not easily ported 
-      // to offline context without refactoring everything to AudioWorklets or pre-rendering.
-      // For this MVP step, we skip them in export.
-
-      const renderedBuffer = await offlineCtx.startRendering();
-      return audioBufferToWav(renderedBuffer);
+      return audioBufferToWav(await offlineCtx.startRendering());
   }
 }
 

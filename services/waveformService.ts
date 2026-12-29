@@ -1,9 +1,4 @@
 
-interface WaveformJob {
-    id: string;
-    resolve: (bitmap: ImageBitmap | null) => void;
-}
-
 class WaveformService {
     private workers: Worker[] = [];
     private pending = new Map<string, (bitmap: ImageBitmap | null) => void>();

@@ -1,5 +1,5 @@
 
-import { MidiNote, AutomationPoint } from "../types";
+import { Clip, MidiNote, AutomationPoint } from "../types";
 
 // Asynchronous WAV Encoding via Worker
 export function audioBufferToWav(buffer: AudioBuffer): Promise<Blob> {
@@ -129,6 +129,64 @@ export const getAutomationValueAtTime = (points: AutomationPoint[], time: number
         const t = (time - pPrev.time) / (pNext.time - pPrev.time);
         return pPrev.value + (pNext.value - pPrev.value) * t;
     }
+};
+
+export const noteToFreq = (note: number): number => 440 * Math.pow(2, (note - 69) / 12);
+
+// The notes of a MIDI clip that start in [from, to), in timeline seconds. The pattern repeats every
+// loopLength until the clip ends, and the clip's end cuts the notes still sounding.
+export const getClipNotes = (clip: Clip, from: number, to: number): MidiNote[] => {
+    const clipEnd = clip.start + clip.duration;
+    const loopLength = clip.loopLength || clip.duration;
+    const windowStart = Math.max(from, clip.start);
+    const windowEnd = Math.min(to, clipEnd);
+    if (!clip.notes || loopLength <= 0 || windowStart >= windowEnd) return [];
+
+    const events: MidiNote[] = [];
+    for (const note of clip.notes) {
+        const first = clip.start - (clip.offset || 0) + note.start;
+        for (let k = Math.max(0, Math.floor((windowStart - first) / loopLength)); ; k++) {
+            const start = first + k * loopLength;
+            if (start >= windowEnd) break;
+            if (start >= windowStart) events.push({ ...note, start, duration: Math.min(note.duration, clipEnd - start) });
+        }
+    }
+    return events;
+};
+
+export const quantizeNotes = (notes: MidiNote[], grid: number): MidiNote[] => notes.map(n => ({
+    ...n,
+    start: Math.round(n.start / grid) * grid,
+    duration: Math.max(grid, Math.round(n.duration / grid) * grid)
+}));
+
+export const splitClip = (clip: Clip, time: number): [Clip, Clip] => {
+    const elapsed = time - clip.start;
+    const rate = (clip.speed || 1) * Math.pow(2, (clip.detune || 0) / 1200);
+    const first: Clip = { ...clip, duration: elapsed, fadeOut: 0.05 };
+    const second: Clip = {
+        ...clip,
+        id: crypto.randomUUID(),
+        name: `${clip.name} (cut)`,
+        start: time,
+        offset: clip.offset + elapsed * rate, // offset is in buffer seconds
+        duration: clip.duration - elapsed,
+        fadeIn: 0.05
+    };
+
+    if (clip.notes) {
+        // Write out the repeats, so that each half keeps what was playing there
+        const notes = getClipNotes(clip, clip.start, clip.start + clip.duration).map(n => ({ ...n, start: n.start - clip.start }));
+        first.notes = notes.filter(n => n.start < elapsed).map(n => ({ ...n, duration: Math.min(n.duration, elapsed - n.start) }));
+        second.notes = notes.filter(n => n.start + n.duration > elapsed).map(n => {
+            const start = Math.max(n.start, elapsed);
+            return { ...n, start: start - elapsed, duration: n.start + n.duration - start };
+        });
+        first.offset = second.offset = 0;
+        first.loopLength = first.duration;
+        second.loopLength = second.duration;
+    }
+    return [first, second];
 };
 
 // EQ Constants matching AudioEngine

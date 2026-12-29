@@ -76,6 +76,14 @@ describe('AudioRecorder', () => {
         expect(ctx.createMediaStreamSource).toHaveBeenCalled();
     });
 
+    it('keeps the input chosen in Settings when a recording opens it again', async () => {
+        await recorder.initInput('mic1');
+        await recorder.initInput();
+        const calls = (navigator.mediaDevices.getUserMedia as any).mock.calls;
+        expect(calls[calls.length - 1][0]).toEqual({ audio: { deviceId: { exact: 'mic1' } } });
+        expect(recorder.selectedInputDeviceId).toBe('mic1');
+    });
+
     it('starts recording', async () => {
         await recorder.start(false);
         expect(recorder['mediaRecorder']?.state).toBe('recording');

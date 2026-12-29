@@ -75,7 +75,7 @@ export function computeWaveformPeaks(channelData: Float32Array, samplesPerPeak: 
       const start = i * samplesPerPeak;
       const end = Math.min(start + samplesPerPeak, channelData.length);
       let max = 0;
-      const stride = 10; 
+      const stride = Math.max(1, Math.min(10, Math.floor(samplesPerPeak / 10)));
       for (let j = start; j < end; j += stride) {
         const val = Math.abs(channelData[j]);
         if (val > max) max = val;

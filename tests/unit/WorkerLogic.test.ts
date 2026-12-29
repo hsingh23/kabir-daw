@@ -29,9 +29,9 @@ describe('Worker Logic (Audio Math)', () => {
         // Chunk 3: [0.3, 0.3] -> max 0.3
         
         expect(peaks.length).toBe(3);
-        expect(peaks[0]).toBe(0.5);
-        expect(peaks[1]).toBe(0.9);
-        expect(peaks[2]).toBe(0.3);
+        expect(peaks[0]).toBeCloseTo(0.5);
+        expect(peaks[1]).toBeCloseTo(0.9);
+        expect(peaks[2]).toBeCloseTo(0.3);
     });
 
     it('encodes WAV blob correctly', () => {

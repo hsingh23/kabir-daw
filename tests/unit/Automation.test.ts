@@ -34,7 +34,7 @@ describe('AudioEngine Automation', () => {
         gainParam.linearRampToValueAtTime = vi.fn();
 
         // Start playback state
-        (audio as any)._isPlaying = true;
+        audio.isPlaying = true;
         (audio as any)._startTime = 0; // Song start at 0 context time for simplicity? 
         // Logic: schedulerWindowStart = now - _startTime.
         // If _startTime = 0, schedulerWindowStart = 10.
