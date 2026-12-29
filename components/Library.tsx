@@ -32,6 +32,7 @@ const Library: React.FC<LibraryProps> = ({ onLoadProject, onCreateNewProject, on
   const [assets, setAssets] = useState<AssetMetadata[]>([]);
   const [loadingAssets, setLoadingAssets] = useState(false);
   const [previewing, setPreviewing] = useState<string | null>(null);
+  const previewSourceRef = useRef<AudioBufferSourceNode | null>(null);
   
   // Search & Filter
   const [searchQuery, setSearchQuery] = useState('');
@@ -107,12 +108,22 @@ const Library: React.FC<LibraryProps> = ({ onLoadProject, onCreateNewProject, on
       }
   };
 
+  const stopPreview = () => {
+    if (previewSourceRef.current) {
+        previewSourceRef.current.onended = null;
+        previewSourceRef.current.stop();
+        previewSourceRef.current = null;
+    }
+    setPreviewing(null);
+  };
+
+  useEffect(() => stopPreview, []);
+
   const handlePreview = async (asset: AssetMetadata) => {
     audio.resumeContext(); 
     
     if (previewing === asset.id) {
-        audio.stop();
-        setPreviewing(null);
+        stopPreview();
         return;
     }
     
@@ -121,15 +132,17 @@ const Library: React.FC<LibraryProps> = ({ onLoadProject, onCreateNewProject, on
         if (blob) {
             audio.stop(); 
             const buffer = await audio.loadAudio(asset.id, blob);
+            stopPreview();
             const source = audio.ctx.createBufferSource();
             source.buffer = buffer;
             source.connect(audio.ctx.destination);
             if (asset.type === 'loop') source.loop = true;
             
             source.start();
+            previewSourceRef.current = source;
             setPreviewing(asset.id);
             if (!source.loop) {
-                source.onended = () => setPreviewing(null);
+                source.onended = stopPreview;
             }
         }
     } catch (e) {

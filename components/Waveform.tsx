@@ -74,7 +74,7 @@ const Waveform: React.FC<WaveformProps> = memo(({ bufferKey, color, offset = 0, 
           const bufferDuration = buffer.duration;
           const totalSourceDuration = (duration || bufferDuration) * speed;
           let drawnSourceDuration = 0;
-          let currentSourceTime = (offset * speed) % bufferDuration;
+          let currentSourceTime = offset % bufferDuration;
           if (currentSourceTime < 0) currentSourceTime += bufferDuration;
 
           // Apply Gradient Tint to the Waveform

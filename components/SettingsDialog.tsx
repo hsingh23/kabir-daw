@@ -77,7 +77,9 @@ const SettingsDialog: React.FC<SettingsDialogProps> = ({ onClose, isMidiLearnAct
 
   const loadDevices = async () => {
       try {
-          await navigator.mediaDevices.getUserMedia({ audio: true });
+          // Asked for the permission only (device names are hidden without it)
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          stream.getTracks().forEach(t => t.stop());
       } catch (e) {
           console.warn("Permission denied or not available", e);
       }

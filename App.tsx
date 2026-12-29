@@ -24,7 +24,7 @@ import { ToastProvider, useToast } from './components/Toast';
 import { audio } from './services/audio';
 import { midi } from './services/midi';
 import { saveAudioBlob, saveProject, getProject, getAudioBlob } from './services/db';
-import { moveItem, audioBufferToWav } from './services/utils';
+import { moveItem, audioBufferToWav, quantizeNotes, splitClip } from './services/utils';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { useMidiRouting } from './hooks/useMidiRouting';
 import { useRecordingWorkflow } from './hooks/useRecordingWorkflow'; 
@@ -124,6 +124,7 @@ const AppContent: React.FC = () => {
   
   const rafRef = useRef<number>(0);
   const saveTimeoutRef = useRef<number | null>(null);
+  const unsavedProjectRef = useRef<ProjectState | null>(null);
 
   const { isRecording, startRecording, stopRecording, recordingNotesRef, recordingStartTime } = useRecordingWorkflow({
       project,
@@ -189,11 +190,13 @@ const AppContent: React.FC = () => {
   useEffect(() => {
       if (project === INITIAL_PROJECT) return;
       setSaveStatus('unsaved');
+      unsavedProjectRef.current = project;
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = setTimeout(async () => {
           setSaveStatus('saving');
           try {
             await saveProject(project);
+            if (unsavedProjectRef.current === project) unsavedProjectRef.current = null;
             setSaveStatus('saved');
           } catch (e) {
             setSaveStatus('unsaved');
@@ -204,6 +207,19 @@ const AppContent: React.FC = () => {
 
   const loadProjectState = async (projectId: string) => {
     setIsLoadingProject(true);
+    audio.stop();
+    setIsPlaying(false);
+    // The auto-save still waiting is for the project we are leaving, and loading another one cancels it
+    if (unsavedProjectRef.current) {
+        try {
+            await saveProject(unsavedProjectRef.current);
+            unsavedProjectRef.current = null;
+        } catch (e) {
+            showToast("Failed to save the open project", 'error');
+            setIsLoadingProject(false);
+            return;
+        }
+    }
     audio.clearBuffers();
     const saved = await getProject(projectId);
     if (saved) {
@@ -276,9 +292,9 @@ const AppContent: React.FC = () => {
 
   const handleRecordToggle = useCallback(async () => {
     if (isRecording) {
+        const stopTime = audio.getCurrentTime();
         await stopRecording(selectedTrackId);
         setIsPlaying(false);
-        const stopTime = audio.getCurrentTime();
         setCurrentTime(stopTime); 
     } else {
         let trackIdToRecord = selectedTrackId;
@@ -313,17 +329,7 @@ const AppContent: React.FC = () => {
   const handleSplit = useCallback((clipId: string, time: number) => {
     const clip = project.clips.find(c => c.id === clipId);
     if (!clip || time <= clip.start || time >= clip.start + clip.duration) return;
-    const splitOffset = time - clip.start;
-    
-    const clipA: Clip = { ...clip, duration: splitOffset, fadeOut: 0.05 };
-    const clipB: Clip = { ...clip, id: crypto.randomUUID(), start: time, offset: clip.offset + splitOffset, duration: clip.duration - splitOffset, name: `${clip.name} (cut)`, fadeIn: 0.05 };
-
-    if (clip.notes) {
-        const notesA = clip.notes.filter(n => n.start < splitOffset);
-        const notesB = clip.notes.filter(n => (n.start + n.duration) > splitOffset).map(n => ({ ...n, start: n.start - splitOffset }));
-        clipA.notes = notesA; clipB.notes = notesB; clipB.offset = 0; 
-        clipA.loopLength = clipA.duration; clipB.loopLength = clipB.duration;
-    }
+    const [clipA, clipB] = splitClip(clip, time);
     updateProject(prev => ({ ...prev, clips: prev.clips.map(c => c.id === clipId ? clipA : c).concat(clipB) }));
     setSelectedClipIds([clipB.id]);
     analytics.track('arranger_clip_split');
@@ -331,13 +337,14 @@ const AppContent: React.FC = () => {
 
   const handleSplitAtPlayhead = useCallback(() => {
       let splitCount = 0;
-      if (selectedClipIds.length > 0) selectedClipIds.forEach(id => { handleSplit(id, currentTime); splitCount++; });
+      const playhead = isPlaying ? audio.getCurrentTime() : currentTime;
+      if (selectedClipIds.length > 0) selectedClipIds.forEach(id => { handleSplit(id, playhead); splitCount++; });
       else if (selectedTrackId) {
-          const clipsToSplit = project.clips.filter(c => c.trackId === selectedTrackId && c.start < currentTime && (c.start + c.duration) > currentTime);
-          clipsToSplit.forEach(c => { handleSplit(c.id, currentTime); splitCount++; });
+          const clipsToSplit = project.clips.filter(c => c.trackId === selectedTrackId && c.start < playhead && (c.start + c.duration) > playhead);
+          clipsToSplit.forEach(c => { handleSplit(c.id, playhead); splitCount++; });
       }
       if (splitCount > 0) showToast("Split clip(s)", 'info');
-  }, [selectedClipIds, selectedTrackId, currentTime, project.clips, handleSplit, showToast]);
+  }, [selectedClipIds, selectedTrackId, isPlaying, currentTime, project.clips, handleSplit, showToast]);
 
   const handleDuplicateTrack = useCallback((trackId: string) => {
       const track = project.tracks.find(t => t.id === trackId);
@@ -371,13 +378,7 @@ const AppContent: React.FC = () => {
           clips: prev.clips.map(c => { 
               if (selectedClipIds.includes(c.id)) { 
                   const qStart = Math.round(c.start / grid) * grid; 
-                  let notes = c.notes;
-                  if (notes) {
-                      notes = notes.map(n => ({
-                          ...n, start: Math.round(n.start / grid) * grid, duration: Math.max(grid, Math.round(n.duration / grid) * grid)
-                      }));
-                  }
-                  return { ...c, start: qStart, notes }; 
+                  return { ...c, start: qStart, notes: c.notes && quantizeNotes(c.notes, grid) }; 
               } 
               return c; 
           }) 
@@ -392,7 +393,6 @@ const AppContent: React.FC = () => {
   useEffect(() => {
     const loop = () => {
       if (isPlaying) {
-        // Changed method name to processSchedule
         audio.processSchedule(project.tracks, project.clips);
         const time = audio.getCurrentTime();
         if (project.isLooping && time >= project.loopEnd && !isRecording) {
@@ -415,12 +415,13 @@ const AppContent: React.FC = () => {
 
   const stop = useCallback(() => {
     if (isRecording) { handleRecordToggle(); return; }
+    const stopTime = isPlaying ? audio.getCurrentTime() : currentTime;
     audio.stop();
     setIsPlaying(false);
     if (project.returnToStartOnStop) setCurrentTime(project.isLooping ? project.loopStart : 0);
-    else setCurrentTime(audio.getCurrentTime());
+    else setCurrentTime(stopTime);
     analytics.track('transport_stop');
-  }, [isRecording, handleRecordToggle, project.isLooping, project.loopStart, project.returnToStartOnStop]);
+  }, [isRecording, isPlaying, currentTime, handleRecordToggle, project.isLooping, project.loopStart, project.returnToStartOnStop]);
 
   const handleExport = useCallback(async (options: { type: 'master' | 'stems' }) => {
       if (project.clips.length === 0) { showToast("Nothing to export!", 'error'); return; }
@@ -550,7 +551,7 @@ const AppContent: React.FC = () => {
       )}
 
       {inspectorTrack && <TrackInspector track={inspectorTrack} updateTrack={updateTrack} onClose={() => setInspectorTrackId(null)} onDeleteTrack={(id) => { if (confirm("Delete track?")) { updateProject(prev => ({...prev, tracks: prev.tracks.filter(t => t.id !== id), clips: prev.clips.filter(c => c.trackId !== id)})); setInspectorTrackId(null); showToast("Track deleted", 'info'); }}} onDuplicateTrack={handleDuplicateTrack} />}
-      {inspectorClip && <ClipInspector clip={inspectorClip} updateClip={updateClip} onClose={() => setInspectorClipId(null)} onDeleteClip={(id) => { updateProject(prev => ({...prev, clips: prev.clips.filter(c => c.id !== id)})); setInspectorClipId(null); showToast("Clip deleted", 'info'); }} onDuplicateClip={(id) => { const c = project.clips.find(clip => clip.id === id); if(c) { updateProject(prev => ({...prev, clips: [...prev.clips, {...c, id: crypto.randomUUID(), start: c.start + c.duration, name: `${c.name} (Copy)`}]})); showToast("Clip duplicated", 'success'); }}} onProcessAudio={handleProcessAudio} />}
+      {inspectorClip && <ClipInspector clip={inspectorClip} bpm={project.bpm} updateClip={updateClip} onClose={() => setInspectorClipId(null)} onDeleteClip={(id) => { updateProject(prev => ({...prev, clips: prev.clips.filter(c => c.id !== id)})); setInspectorClipId(null); showToast("Clip deleted", 'info'); }} onDuplicateClip={(id) => { const c = project.clips.find(clip => clip.id === id); if(c) { updateProject(prev => ({...prev, clips: [...prev.clips, {...c, id: crypto.randomUUID(), start: c.start + c.duration, name: `${c.name} (Copy)`}]})); showToast("Clip duplicated", 'success'); }}} onProcessAudio={handleProcessAudio} />}
       
       {showMasterInspector && <MasterInspector onClose={() => setShowMasterInspector(false)} />}
       

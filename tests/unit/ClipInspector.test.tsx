@@ -24,6 +24,7 @@ describe('ClipInspector Component', () => {
   it('renders clip details', () => {
     const { getByDisplayValue, getByText } = render(
       <ClipInspector 
+        bpm={120}
         clip={mockClip} 
         updateClip={() => {}} 
         onDeleteClip={() => {}} 
@@ -40,6 +41,7 @@ describe('ClipInspector Component', () => {
     const updateClip = vi.fn();
     const { getByLabelText } = render(
       <ClipInspector 
+        bpm={120}
         clip={mockClip} 
         updateClip={updateClip} 
         onDeleteClip={() => {}} 
@@ -57,6 +59,7 @@ describe('ClipInspector Component', () => {
     const updateClip = vi.fn();
     const { container } = render(
         <ClipInspector 
+        bpm={120}
           clip={mockClip} 
           updateClip={updateClip} 
           onDeleteClip={() => {}} 
@@ -77,6 +80,7 @@ describe('ClipInspector Component', () => {
       const updateClip = vi.fn();
       const { getByLabelText } = render(
         <ClipInspector 
+        bpm={120}
           clip={mockClip} 
           updateClip={updateClip} 
           onDeleteClip={() => {}} 
@@ -100,6 +104,7 @@ describe('ClipInspector Component', () => {
       const onDeleteClip = vi.fn();
       const { getByText } = render(
         <ClipInspector 
+        bpm={120}
           clip={mockClip} 
           updateClip={() => {}} 
           onDeleteClip={onDeleteClip} 

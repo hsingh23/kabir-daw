@@ -6,10 +6,11 @@ import { getPitchAtY, getTimeAtX, getNoteAtPosition } from '../services/utils';
 interface PianoRollProps {
   notes: MidiNote[];
   duration: number;
+  bpm: number;
   onNotesChange: (notes: MidiNote[]) => void;
 }
 
-const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, onNotesChange }) => {
+const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, bpm, onNotesChange }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [selectedNoteIndex, setSelectedNoteIndex] = useState<number | null>(null);
@@ -20,6 +21,9 @@ const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, onNotesChange })
   const minPitch = 36; // C2
   const maxPitch = 84; // C6
   const keysWidth = 50;
+  const secondsPerBeat = 60 / bpm;
+  const newNoteLength = secondsPerBeat / 2;
+  const snap = secondsPerBeat / 8;
   
   // Interaction State
   const [dragState, setDragState] = useState<{
@@ -106,7 +110,6 @@ const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, onNotesChange })
       }
 
       // 3. Vertical Time Grid
-      const secondsPerBeat = 0.5; // Assuming 120bpm for grid visual default
       const gridSpacing = zoomX * secondsPerBeat;
       
       for (let x = keysWidth; x < width; x += gridSpacing) {
@@ -178,7 +181,7 @@ const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, onNotesChange })
 
   useEffect(() => {
       draw();
-  }, [notes, duration, zoomX, selectedNoteIndex]);
+  }, [notes, duration, bpm, zoomX, selectedNoteIndex]);
 
   const handlePointerDown = (e: React.PointerEvent) => {
       const rect = canvasRef.current!.getBoundingClientRect();
@@ -222,15 +225,13 @@ const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, onNotesChange })
           // Create new note
           const pitch = getPitchAtY(y, noteHeight, maxPitch);
           const time = getTimeAtX(x, keysWidth, zoomX);
-          // Snap to 16th (0.125s at 120bpm approx, or just 0.125s relative grid)
-          // Ideally use grid settings, defaulting to 0.25s here
-          const snappedTime = Math.floor(time * 4) / 4; 
+          const snappedTime = Math.floor(time / newNoteLength) * newNoteLength;
           
           if (pitch >= minPitch && pitch <= maxPitch) {
               const newNote: MidiNote = {
                   note: pitch,
                   start: snappedTime,
-                  duration: 0.25,
+                  duration: newNoteLength,
                   velocity: 100
               };
               const newNotes = [...notes, newNote];
@@ -244,7 +245,7 @@ const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, onNotesChange })
                   startY: y,
                   initialStart: snappedTime,
                   initialPitch: pitch,
-                  initialDuration: 0.25
+                  initialDuration: newNoteLength
               });
           } else {
               setSelectedNoteIndex(null);
@@ -274,7 +275,7 @@ const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, onNotesChange })
       if (dragState.type === 'move') {
           // Time
           const newStart = Math.max(0, dragState.initialStart + deltaSeconds);
-          const snappedStart = Math.round(newStart * 16) / 16;
+          const snappedStart = Math.round(newStart / snap) * snap;
           note.start = snappedStart;
           
           // Pitch
@@ -284,8 +285,8 @@ const PianoRoll: React.FC<PianoRollProps> = ({ notes, duration, onNotesChange })
       } else {
           // Resize
           const newDuration = Math.max(0.05, dragState.initialDuration + deltaSeconds);
-          const snappedDuration = Math.round(newDuration * 16) / 16;
-          note.duration = Math.max(0.0625, snappedDuration);
+          const snappedDuration = Math.round(newDuration / snap) * snap;
+          note.duration = Math.max(snap, snappedDuration);
       }
       
       updatedNotes[dragState.noteIndex] = note;

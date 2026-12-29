@@ -30,9 +30,9 @@ const AudioSync: React.FC = () => {
             audio.setMasterCompressor(
                 project.masterCompressor.threshold, 
                 project.masterCompressor.ratio, 
-                project.masterCompressor.knee || 30, 
-                project.masterCompressor.attack || 0.003, 
-                project.masterCompressor.release || 0.25
+                project.masterCompressor.knee ?? 30, 
+                project.masterCompressor.attack ?? 0.003, 
+                project.masterCompressor.release ?? 0.25
             );
         }
         if (project.masterEq) {
