@@ -1,7 +1,6 @@
 
 import '@testing-library/jest-dom';
 import { vi, afterEach } from 'vitest';
-import { audio } from '../services/audio';
 
 // Mock Web Audio API
 class AudioNodeMock {
@@ -39,6 +38,10 @@ class AudioParamMock {
 
 class GainNodeMock extends AudioNodeMock {
   gain = new AudioParamMock();
+}
+
+class DelayNodeMock extends AudioNodeMock {
+  delayTime = new AudioParamMock();
 }
 
 class OscillatorNodeMock extends AudioNodeMock {
@@ -88,7 +91,7 @@ class AudioContextMock {
   createOscillator() { return new OscillatorNodeMock(this); }
   createDynamicsCompressor() { return new DynamicsCompressorNodeMock(this); }
   createConvolver() { return new AudioNodeMock(this) as any; }
-  createDelay() { return new AudioNodeMock(this) as any; } // DelayNode has delayTime param, simplified here
+  createDelay() { return new DelayNodeMock(this); }
   createStereoPanner() { return new StereoPannerNodeMock(this); }
   createBiquadFilter() { return new BiquadFilterNodeMock(this); }
   createAnalyser() { return new AnalyserNodeMock(this); }
@@ -110,6 +113,9 @@ class OfflineAudioContextMock extends AudioContextMock {
 window.AudioContext = AudioContextMock as any;
 (window as any).webkitAudioContext = AudioContextMock as any;
 (window as any).OfflineAudioContext = OfflineAudioContextMock as any;
+
+// The engine is built on import: only now is there an AudioContext for it
+const { audio } = await import('../services/audio');
 
 // Mock ResizeObserver
 globalThis.ResizeObserver = class ResizeObserver {

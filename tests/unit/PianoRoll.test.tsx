@@ -20,7 +20,7 @@ describe('PianoRoll Component', () => {
 
     it('renders canvas', () => {
         const { container } = render(
-            <PianoRoll notes={mockNotes} duration={4} onNotesChange={onNotesChange} />
+            <PianoRoll notes={mockNotes} duration={4} bpm={120} onNotesChange={onNotesChange} />
         );
         const canvas = container.querySelector('canvas');
         expect(canvas).toBeInTheDocument();
@@ -28,7 +28,7 @@ describe('PianoRoll Component', () => {
 
     it('adds note on click', () => {
         const { container } = render(
-            <PianoRoll notes={mockNotes} duration={4} onNotesChange={onNotesChange} />
+            <PianoRoll notes={mockNotes} duration={4} bpm={120} onNotesChange={onNotesChange} />
         );
         const canvas = container.querySelector('canvas')!;
         
@@ -49,7 +49,7 @@ describe('PianoRoll Component', () => {
         ];
         
         const { container } = render(
-            <PianoRoll notes={existingNotes} duration={4} onNotesChange={onNotesChange} />
+            <PianoRoll notes={existingNotes} duration={4} bpm={120} onNotesChange={onNotesChange} />
         );
         const canvas = container.querySelector('canvas')!;
         

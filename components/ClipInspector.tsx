@@ -4,10 +4,12 @@ import { Clip } from '../types';
 import Knob from './Knob';
 import PianoRoll from './PianoRoll';
 import { audio } from '../services/audio';
+import { quantizeNotes } from '../services/utils';
 import { X, Copy, Trash2, Clock, Music2, TrendingUp, Scissors, FlipHorizontal, BarChart2, Palette, MicOff, Mic, Gauge, Piano, AlignStartVertical } from 'lucide-react';
 
 interface ClipInspectorProps {
   clip: Clip;
+  bpm: number;
   updateClip: (id: string, updates: Partial<Clip>) => void;
   onDeleteClip: (id: string) => void;
   onDuplicateClip: (id: string) => void;
@@ -19,7 +21,7 @@ const CLIP_COLORS = [
     '#ef4444', '#3b82f6', '#22c55e', '#eab308', '#a855f7', '#f97316', '#06b6d4', '#ec4899', '#71717a'
 ];
 
-const ClipInspector: React.FC<ClipInspectorProps> = ({ clip, updateClip, onDeleteClip, onDuplicateClip, onProcessAudio, onClose }) => {
+const ClipInspector: React.FC<ClipInspectorProps> = ({ clip, bpm, updateClip, onDeleteClip, onDuplicateClip, onProcessAudio, onClose }) => {
   
   const currentDetune = clip.detune || 0;
   const semitones = Math.floor(currentDetune / 100);
@@ -33,24 +35,8 @@ const ClipInspector: React.FC<ClipInspectorProps> = ({ clip, updateClip, onDelet
 
   const handleQuantize = () => {
       if (!clip.notes) return;
-      // Default to 1/16th grid (0.25s at 120bpm, but grid is in seconds for now if we don't have BPM ref here easily. 
-      // Actually notes start is in seconds. We should quantize to 16th grid.
-      // Assuming 120bpm for "visual" feel or passing BPM prop. 
-      // For proper quantization we really need project BPM.
-      // However, most DAWs use a grid setting. Let's assume standard 1/16th quantization (0.125s relative grid? No, 120bpm = 0.5s/beat -> 1/16 = 0.125s).
-      
-      // Since we lack BPM in this component's props directly (design limitation), 
-      // let's use a fixed grid of 0.125s (approx 1/16 @ 120bpm) OR modify props.
-      // Better: Use a simple rounding for now or pass BPM. 
-      // Let's assume 1/16th grid.
-      const grid = 0.125; 
-      
-      const newNotes = clip.notes.map(n => ({
-          ...n,
-          start: Math.round(n.start / grid) * grid,
-          duration: Math.max(grid, Math.round(n.duration / grid) * grid)
-      }));
-      updateClip(clip.id, { notes: newNotes });
+      const grid = 60 / bpm / 4; // 1/16
+      updateClip(clip.id, { notes: quantizeNotes(clip.notes, grid) });
   };
 
   const handleGainChange = (v: number) => {
@@ -91,6 +77,7 @@ const ClipInspector: React.FC<ClipInspectorProps> = ({ clip, updateClip, onDelet
                   <PianoRoll 
                       notes={clip.notes} 
                       duration={clip.duration} 
+                      bpm={bpm}
                       onNotesChange={(notes) => updateClip(clip.id, { notes })} 
                   />
               </div>

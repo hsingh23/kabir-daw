@@ -7,12 +7,9 @@ class MidiService {
   private noteOnListeners: Set<MidiNoteHandler> = new Set();
   private noteOffListeners: Set<MidiNoteHandler> = new Set();
   private controlChangeListeners: Set<MidiControlHandler> = new Set();
-  public isSupported: boolean = false;
 
-  constructor() {
-    if (typeof navigator !== 'undefined' && navigator.requestMIDIAccess) {
-      this.isSupported = true;
-    }
+  get isSupported(): boolean {
+    return typeof navigator !== 'undefined' && !!navigator.requestMIDIAccess;
   }
 
   async init() {

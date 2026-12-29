@@ -35,7 +35,7 @@ describe('Audio Processing Logic', () => {
                     length: 4,
                     sampleRate: 44100,
                     getChannelData: vi.fn(() => newData),
-                    copyToChannel: vi.fn()
+                    copyToChannel: vi.fn((data: Float32Array) => newData.set(data))
                 };
             })
         };
